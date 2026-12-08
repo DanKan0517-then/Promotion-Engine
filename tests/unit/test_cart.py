@@ -23,8 +23,7 @@ def test_cart_line_total():
 
 def test_cart_line_unit_ids():
     line = create_line()
-
-    assert line.unit_ids() == ["BURGER#1", "BURGER#2"]
+    assert line.unit_ids() == ["LINE-1#1", "LINE-1#2"]
 
 
 def test_cart_total():

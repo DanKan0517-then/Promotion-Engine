@@ -36,9 +36,9 @@ class CartLine:
 
     def unit_ids(self) -> list[str]:
         return [
-            f"{self.product_id}#{i + 1}"
-            for i in range(self.quantity)
-        ]
+        f"{self.line_id}#{i + 1}"
+        for i in range(self.quantity)
+    ]
 
 
 @dataclass(frozen=True)
