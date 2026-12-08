@@ -1,96 +1,114 @@
-
 import logging
-from threading import Event, Thread
-from time import monotonic
+import threading
+import time
 
-from sqlalchemy.orm import Session
-
-from app.services.postgres_versioned_pricing_service import (
-    PostgresVersionedPricingService,
-)
+from app.db.session import SessionLocal
 
 logger = logging.getLogger(__name__)
 
 
 class RedisRuleVersionSubscriber:
-    """
-    Listens for rule publication notifications.
-
-    Notifications trigger a reload from PostgreSQL.
-    Periodic polling recovers from missed Pub/Sub messages.
-    """
-
     CHANNEL = "promotion:rule-version:published"
 
-    def __init__(
-        self,
-        redis_client,
-        pricing_service: PostgresVersionedPricingService,
-        session_factory,
-        poll_interval_seconds: int = 30,
-    ):
+    def __init__(self, redis_client, pricing_service):
         self.redis_client = redis_client
         self.pricing_service = pricing_service
-        self.session_factory = session_factory
-        self.poll_interval_seconds = poll_interval_seconds
-
-        self._stop_event = Event()
-        self._thread: Thread | None = None
+        self.stop_event = threading.Event()
+        self.thread = None
 
     def start(self):
-        if self._thread and self._thread.is_alive():
+        """Start the background Redis listener."""
+        if self.thread and self.thread.is_alive():
             return
 
-        self._stop_event.clear()
-        self._thread = Thread(
-            target=self._run,
+        self.stop_event.clear()
+
+        self.thread = threading.Thread(
+            target=self._listen,
             name="rule-version-subscriber",
             daemon=True,
         )
-        self._thread.start()
+        self.thread.start()
+
+        logger.info("Redis rule-version subscriber started")
 
     def stop(self):
-        self._stop_event.set()
+        """Stop the background listener gracefully."""
+        self.stop_event.set()
 
-        if self._thread:
-            self._thread.join(timeout=5)
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=5)
 
-    def _refresh_from_database(self):
-        db: Session = self.session_factory()
+        logger.info("Redis rule-version subscriber stopped")
+
+    def _refresh_snapshot(self):
+        """
+        Load the currently published version from PostgreSQL.
+
+        The database is the source of truth. Redis only notifies
+        replicas that a newer version may be available.
+        """
+        db = SessionLocal()
 
         try:
-            version = self.pricing_service.refresh_active_snapshot(db)
-            logger.info("Active rule cache refreshed to version %s", version)
+            self.pricing_service.refresh_active_snapshot(db)
         finally:
             db.close()
 
-    def _run(self):
-        pubsub = self.redis_client.pubsub(
-            ignore_subscribe_messages=True
-        )
+    def _listen(self):
+        """Listen for version notifications and refresh local snapshots."""
+        while not self.stop_event.is_set():
+            pubsub = None
 
-        try:
-            pubsub.subscribe(self.CHANNEL)
-            last_refresh = monotonic()
+            try:
+                pubsub = self.redis_client.pubsub()
+                pubsub.subscribe(self.CHANNEL)
 
-            while not self._stop_event.is_set():
-                message = pubsub.get_message(timeout=1.0)
-                now = monotonic()
-
-                notification_received = message is not None
-                polling_due = (
-                    now - last_refresh >= self.poll_interval_seconds
+                logger.info(
+                    "Subscribed to Redis channel: %s",
+                    self.CHANNEL,
                 )
 
-                if notification_received or polling_due:
+                # Refresh immediately after reconnecting. This recovers
+                # notifications missed while this replica was offline.
+                self._refresh_snapshot()
+
+                while not self.stop_event.is_set():
+                    message = pubsub.get_message(
+                        ignore_subscribe_messages=True,
+                        timeout=1.0,
+                    )
+
+                    if not message:
+                        continue
+
+                    if message.get("type") != "message":
+                        continue
+
+                    payload = message.get("data")
+                    logger.info(
+                        "Received promotion version notification: %s",
+                        payload,
+                    )
+
                     try:
-                        self._refresh_from_database()
+                        self._refresh_snapshot()
+                        logger.info("Local promotion snapshot refreshed")
                     except Exception:
                         logger.exception(
-                            "Could not refresh active promotion rules"
+                            "Could not refresh promotion snapshot"
                         )
 
-                    last_refresh = now
+            except Exception:
+                if not self.stop_event.is_set():
+                    logger.exception(
+                        "Redis subscriber connection failed; retrying"
+                    )
+                    self.stop_event.wait(2)
 
-        finally:
-            pubsub.close()
+            finally:
+                if pubsub is not None:
+                    try:
+                        pubsub.close()
+                    except Exception:
+                        logger.exception("Could not close Redis pubsub")

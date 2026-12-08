@@ -1,3 +1,4 @@
 -r requirements.txt
 pytest
 httpx
+hypothesis>=6.0

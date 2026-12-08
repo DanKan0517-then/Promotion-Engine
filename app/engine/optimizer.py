@@ -143,56 +143,8 @@ def _evaluate_selected(
     return tuple(effective), total_discount
 
 
-def optimize_promotions(
-    candidates: CandidateGenerationResult,
-    cart: Cart,
-) -> OptimizationResult:
-    """
-    Find the valid promotion combination with the lowest cart total.
-
-    Uses Branch and Bound.
-
-    The pruning upper bound uses the sum of requested discounts.
-    This can overestimate the achievable discount because it ignores
-    overlapping unit capacity, but it can never underestimate it.
-    Therefore, pruning remains safe.
-    """
-
-    options = []
-
-    rejected = [
-        PromotionRejection(
-            rule_id=item.rule_id,
-            reason=item.reason,
-        )
-        for item in candidates.rejected_rules
-    ]
-
-    # Calculate each candidate's requested discount once.
-    for rule in candidates.eligible_rules:
-        application = calculate_discount(rule, cart)
-
-        if application.discount_minor <= 0:
-            rejected.append(
-                PromotionRejection(
-                    rule_id=rule.rule_id,
-                    reason="NO_DISCOUNT_AVAILABLE",
-                )
-            )
-            continue
-
-        options.append((rule, application))
-
-    # High potential discounts are explored first.
-    # This helps discover strong solutions early.
-    options.sort(
-        key=lambda item: (
-            -item[1].discount_minor,
-            -item[0].priority,
-            item[0].rule_id,
-        )
-    )
-
+def _solve_component(options, cart, cart_units):
+    """Branch and bound over one independent group of promotions."""
     # Suffix sums give an optimistic upper bound.
     suffix_discount = [0] * (len(options) + 1)
 
@@ -201,8 +153,6 @@ def optimize_promotions(
             suffix_discount[index + 1]
             + options[index][1].discount_minor
         )
-
-    cart_units = expand_cart_units(cart)
 
     best_discount = 0
     best_priority = 0
@@ -302,6 +252,101 @@ def optimize_promotions(
         index=0,
         requested_discount_sum=0,
     )
+
+    return best_discount, best_selected
+
+
+def optimize_promotions(
+    candidates: CandidateGenerationResult,
+    cart: Cart,
+) -> OptimizationResult:
+    """
+    Find the valid promotion combination with the lowest cart total.
+
+    Uses Branch and Bound.
+
+    The pruning upper bound uses the sum of requested discounts.
+    This can overestimate the achievable discount because it ignores
+    overlapping unit capacity, but it can never underestimate it.
+    Therefore, pruning remains safe.
+    """
+
+    options = []
+
+    rejected = [
+        PromotionRejection(
+            rule_id=item.rule_id,
+            reason=item.reason,
+        )
+        for item in candidates.rejected_rules
+    ]
+
+    # Calculate each candidate's requested discount once.
+    for rule in candidates.eligible_rules:
+        application = calculate_discount(rule, cart)
+
+        if application.discount_minor <= 0:
+            rejected.append(
+                PromotionRejection(
+                    rule_id=rule.rule_id,
+                    reason="NO_DISCOUNT_AVAILABLE",
+                )
+            )
+            continue
+
+        options.append((rule, application))
+
+    # High potential discounts are explored first.
+    # This helps discover strong solutions early.
+    options.sort(
+        key=lambda item: (
+            -item[1].discount_minor,
+            -item[0].priority,
+            item[0].rule_id,
+        )
+    )
+
+    cart_units = expand_cart_units(cart)
+
+    # Rules sharing no units and no exclusivity group cannot interact,
+    # so the best-price search is solved per independent component.
+    # This keeps branch-and-bound exponential only in component size.
+    parent = list(range(len(options)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    owner: dict[object, int] = {}
+    for idx, (rule, application) in enumerate(options):
+        keys = [("u", u) for u in application.affected_unit_ids]
+        if rule.exclusivity_group is not None:
+            keys.append(("g", rule.exclusivity_group))
+        for key in keys:
+            if key in owner:
+                parent[find(idx)] = find(owner[key])
+            else:
+                owner[key] = idx
+
+    components: dict[int, list] = {}
+    for idx, option in enumerate(options):
+        components.setdefault(find(idx), []).append(option)
+
+    best_discount = 0
+    best_selected_all: list = []
+
+    for component in sorted(
+        components.values(), key=lambda c: c[0][0].rule_id
+    ):
+        comp_discount, comp_selected = _solve_component(
+            component, cart, cart_units
+        )
+        best_discount += comp_discount
+        best_selected_all.extend(comp_selected)
+
+    best_selected = tuple(best_selected_all)
 
     selected_rule_ids = {
         rule.rule_id
