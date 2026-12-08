@@ -1,6 +1,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from gc import get_count
 
 from app.domain.cart import Cart
 from app.domain.promotion import (
@@ -129,6 +130,14 @@ def check_eligibility(
 
         if buy_count < rule.buy_quantity:
             return EligibilityResult(False, "BUY_QUANTITY_NOT_MET")
+        get_count = _count_matching_units(
+                    cart,
+                    rule.get_product_ids,
+                    rule.get_category_ids,
+                )
+
+        if get_count < rule.get_quantity:
+            return EligibilityResult(False, "GET_QUANTITY_NOT_MET")
 
         if total_eligible_units < rule.buy_quantity + rule.get_quantity:
             return EligibilityResult(False, "GET_QUANTITY_NOT_MET")
